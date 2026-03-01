@@ -1,4 +1,7 @@
-use crate::*;
+use crate::{Element, Node};
+
+use std::str::FromStr;
+use std::convert::Infallible;
 
 use thiserror::Error;
 
@@ -52,7 +55,7 @@ pub enum ErrorNodesIntoElementsArray {
 
 #[non_exhaustive]
 #[derive(Debug, Error)]
-pub enum Error<U = Infallible> {
+pub enum Error {
   #[error(transparent)] QuickXmlError(#[from] quick_xml::Error),
   #[error(transparent)] UnexpectedElementExpectedText(#[from] ErrorUnexpectedElementExpectedText),
   #[error(transparent)] UnexpectedElementExpectedElement(#[from] ErrorUnexpectedElementExpectedElement),
@@ -63,36 +66,20 @@ pub enum Error<U = Infallible> {
   #[error(transparent)] MissingElement(#[from] ErrorMissingElement),
   #[error(transparent)] MissingAttribute(#[from] ErrorMissingAttribute),
   #[error(transparent)] IncorrectNodesCount(#[from] ErrorIncorrectNodesCount),
-  #[error(transparent)] IncorrectElementsCount(#[from] ErrorIncorrectElementsCount),
-  #[error("failed to parse {1:?}: {0}")] ParseError(U, String),
-  #[error(transparent)] DeserializeError(U)
+  #[error(transparent)] IncorrectElementsCount(#[from] ErrorIncorrectElementsCount)
 }
 
-impl<U> Error<U> {
-  pub fn map<F, V>(self, f: F) -> Error<V> where F: FnOnce(U) -> V {
-    match self {
-      Self::QuickXmlError(error) => Error::QuickXmlError(error),
-      Self::UnexpectedElementExpectedText(error) => Error::UnexpectedElementExpectedText(error),
-      Self::UnexpectedElementExpectedElement(error) => Error::UnexpectedElementExpectedElement(error),
-      Self::UnexpectedTextExpectedElement(error) => Error::UnexpectedTextExpectedElement(error),
-      Self::UnexpectedText(error) => Error::UnexpectedText(error),
-      Self::UnexpectedElementDuplicate(error) => Error::UnexpectedElementDuplicate(error),
-      Self::UnexpectedAttributeDuplicate(error) => Error::UnexpectedAttributeDuplicate(error),
-      Self::MissingElement(error) => Error::MissingElement(error),
-      Self::MissingAttribute(error) => Error::MissingAttribute(error),
-      Self::IncorrectNodesCount(error) => Error::IncorrectNodesCount(error),
-      Self::IncorrectElementsCount(error) => Error::IncorrectElementsCount(error),
-      Self::ParseError(error, message) => Error::ParseError(f(error), message),
-      Self::DeserializeError(error) => Error::DeserializeError(f(error)),
-    }
+impl Error {
+  pub fn new_missing_element(name: impl Into<Box<str>>) -> Self {
+    Error::MissingElement(ErrorMissingElement(name.into()))
   }
 
-  pub fn convert<V>(self) -> Error<V> where U: Into<V> {
-    self.map(Into::into)
+  pub fn new_missing_attribute(name: impl Into<Box<str>>) -> Self {
+    Error::MissingAttribute(ErrorMissingAttribute(name.into()))
   }
 }
 
-impl<U> From<ErrorNodesIntoElementsArray> for Error<U> {
+impl From<ErrorNodesIntoElementsArray> for Error {
   fn from(value: ErrorNodesIntoElementsArray) -> Self {
     match value {
       ErrorNodesIntoElementsArray::UnexpectedText(error) => error.into(),
@@ -104,5 +91,65 @@ impl<U> From<ErrorNodesIntoElementsArray> for Error<U> {
 impl From<quick_xml::events::attributes::AttrError> for Error {
   fn from(error: quick_xml::events::attributes::AttrError) -> Self {
     Error::QuickXmlError(error.into())
+  }
+}
+
+#[derive(Debug, Error)]
+#[error("failed to parse {content:?}: {error}")]
+pub struct ParseError<T: FromStr> {
+  pub content: String,
+  pub error: T::Err
+}
+
+#[derive(Debug, Error)]
+pub enum DeserializeError<E> {
+  #[error(transparent)]
+  Error(Error),
+  #[error(transparent)]
+  Deserialize(E)
+}
+
+impl<E> DeserializeError<E> {
+  pub fn into_error(self) -> Error where E: Into<Error> {
+    match self {
+      Self::Error(error) => error,
+      Self::Deserialize(error) => error.into()
+    }
+  }
+
+  pub fn convert(self) -> E where E: From<Error> {
+    match self {
+      Self::Error(error) => E::from(error),
+      Self::Deserialize(error) => error
+    }
+  }
+}
+
+impl<E> DeserializeError<DeserializeError<E>> {
+  pub fn flatten(self) -> DeserializeError<E> {
+    match self {
+      DeserializeError::Deserialize(error) => match error {
+        DeserializeError::Deserialize(error) => DeserializeError::Deserialize(error),
+        DeserializeError::Error(error) => DeserializeError::Error(error)
+      },
+      DeserializeError::Error(error) => DeserializeError::Error(error)
+    }
+  }
+}
+
+impl<E> From<Error> for DeserializeError<E> {
+  fn from(value: Error) -> Self {
+    DeserializeError::Error(value)
+  }
+}
+
+impl<E> TryFrom<DeserializeError<E>> for Error {
+  type Error = E;
+
+  fn try_from(value: DeserializeError<E>) -> Result<Self, Self::Error> {
+    match value {
+      DeserializeError::Error(error) => Ok(error),
+      DeserializeError::Deserialize(error) => Err(error)
+    }
   }
 }

@@ -63,15 +63,15 @@ impl DeserializeElement for Element {
 }
 
 impl DeserializeNodes for String {
-  type Error = ErrorUnexpectedElementExpectedText;
+  type Error = Error;
 
   fn deserialize_nodes(nodes: Nodes) -> Result<Self, Self::Error> {
-    nodes.try_into_text().map_err(ErrorUnexpectedElementExpectedText)
+    nodes.try_into_text().map_err(ErrorUnexpectedElementExpectedText).map_err(Error::from)
   }
 }
 
 impl DeserializeNodes for Box<str> {
-  type Error = ErrorUnexpectedElementExpectedText;
+  type Error = Error;
 
   fn deserialize_nodes(nodes: Nodes) -> Result<Self, Self::Error> {
     String::deserialize_nodes(nodes).map(String::into_boxed_str)
@@ -79,25 +79,26 @@ impl DeserializeNodes for Box<str> {
 }
 
 impl<T> DeserializeNodes for Vec<T> where T: DeserializeElement {
-  type Error = Error<T::Error>;
+  type Error = DeserializeError<T::Error>;
 
   fn deserialize_nodes(nodes: Nodes) -> Result<Self, Self::Error> {
     nodes.into_iter_raw()
       .filter_map(Node::into_element_ignore_whitespace)
-      .map(|r| r.map_err(ErrorUnexpectedText).map_err(Error::from))
-      .map(|r| r.and_then(|r| T::deserialize_element(r).map_err(Error::DeserializeError)))
+      .map(|r| r.map_err(ErrorUnexpectedText).map_err(|error| DeserializeError::from(Error::from(error))))
+      .map(|r| r.and_then(|r| T::deserialize_element(r).map_err(DeserializeError::Deserialize)))
       .collect()
   }
 }
 
 impl<T, const N: usize> DeserializeNodes for [T; N] where T: DeserializeElement {
-  type Error = Error<T::Error>;
+  type Error = DeserializeError<T::Error>;
 
   fn deserialize_nodes(nodes: Nodes) -> Result<Self, Self::Error> {
-    let elements = nodes.try_into_elements_array::<N>()?;
+    let elements = nodes.try_into_elements_array::<N>()
+      .map_err(|error| DeserializeError::from(Error::from(error)))?;
     let elements = elements.into_iter()
-      .map(|v| T::deserialize_element(v).map_err(Error::DeserializeError))
-      .collect::<Result<Vec<T>, Error<T::Error>>>()?;
+      .map(|v| T::deserialize_element(v).map_err(DeserializeError::Deserialize))
+      .collect::<Result<Vec<T>, DeserializeError<T::Error>>>()?;
     Ok(elements.try_into().ok().expect("infallible"))
   }
 }
@@ -202,11 +203,13 @@ pub fn serialize_nodes_display<T: ToString>(value: &T) -> Nodes {
   Nodes::new_text(value.to_string())
 }
 
-pub fn deserialize_nodes_parse<T: FromStr>(nodes: Nodes) -> Result<T, Error<T::Err>> {
+pub fn deserialize_nodes_parse<T: FromStr>(nodes: Nodes) -> Result<T, DeserializeError<ParseError<T>>> {
   nodes.try_into_text()
-    .map_err(|error| ErrorUnexpectedElementExpectedText(error).into())
+    .map_err(|error| Error::from(ErrorUnexpectedElementExpectedText(error)).into())
     .and_then(|content| {
-      content.parse().map_err(|err| Error::ParseError(err, content))
+      content.parse().map_err(|error| {
+        DeserializeError::Deserialize(ParseError { content, error })
+      })
     })
 }
 
@@ -214,7 +217,7 @@ pub fn deserialize_nodes_parse<T: FromStr>(nodes: Nodes) -> Result<T, Error<T::E
 macro_rules! impl_deserialize_nodes_parse {
   ($($Type:ty),* $(,)?) => {
     $(impl $crate::DeserializeNodes for $Type {
-      type Error = $crate::Error<<$Type as std::str::FromStr>::Err>;
+      type Error = $crate::error::DeserializeError<$crate::error::ParseError<$Type>>;
 
       #[inline]
       fn deserialize_nodes(nodes: $crate::Nodes) -> std::result::Result<Self, Self::Error> {
@@ -400,15 +403,18 @@ impl Nodes {
     T::deserialize_nodes(self)
   }
 
-  pub fn deserialize_named_elements<T, C>(self, name: &str) -> Result<C, Error<T::Error>>
+  pub fn deserialize_named_elements<T, C>(self, name: &str) -> Result<C, DeserializeError<T::Error>>
   where T: DeserializeNodes, C: FromIterator<T> {
     self.into_iter_raw()
       .filter_map(Node::into_element_ignore_whitespace)
       .map(|element| {
-        let element = element.map_err(ErrorUnexpectedText)?;
-        element.expect_named(name)?;
+        let element = element
+          .map_err(ErrorUnexpectedText)
+          .map_err(Error::from)?;
+        element.expect_named(name)
+          .map_err(Error::from)?;
         element.children.deserialize::<T>()
-          .map_err(Error::DeserializeError)
+          .map_err(DeserializeError::Deserialize)
       })
       .collect()
   }
