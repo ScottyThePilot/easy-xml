@@ -17,11 +17,8 @@ use quick_xml::events::attributes::{Attribute, Attributes as AttributesIter};
 
 use std::convert::Infallible;
 use std::io::{BufRead, Write};
-use std::iter::Filter;
 use std::ops::{Deref, DerefMut};
-use std::slice::{Iter as SliceIter, IterMut as SliceIterMut};
 use std::str::FromStr;
-use std::vec::IntoIter as VecIntoIter;
 
 
 
@@ -82,7 +79,7 @@ impl<T> DeserializeNodes for Vec<T> where T: DeserializeElement {
   type Error = DeserializeError<T::Error>;
 
   fn deserialize_nodes(nodes: Nodes) -> Result<Self, Self::Error> {
-    nodes.into_iter_raw()
+    nodes.into_iter_unfiltered()
       .filter_map(Node::into_element_ignore_whitespace)
       .map(|r| r.map_err(ErrorUnexpectedText).map_err(|error| DeserializeError::from(Error::from(error))))
       .map(|r| r.and_then(|r| T::deserialize_element(r).map_err(DeserializeError::Deserialize)))
@@ -306,6 +303,25 @@ impl SerializeNodes for uuid::Uuid {
 
 
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Root<T> {
+  pub element: T
+}
+
+impl<T> DeserializeNodes for Root<T>
+where T: DeserializeElement<Error = Error> {
+  type Error = Error;
+
+  fn deserialize_nodes(nodes: Nodes) -> Result<Self, Self::Error> {
+    nodes.try_into_one_element()
+      .map_err(Error::from)
+      .and_then(T::deserialize_element)
+      .map(|element| Root { element })
+  }
+}
+
+
+
 pub fn serialize_named_elements<I, T>(iterator: I, name: &str) -> Result<Nodes, T::Error>
 where I: IntoIterator<Item = T>, T: SerializeNodes {
   iterator.into_iter()
@@ -355,17 +371,17 @@ impl From<Element> for Node {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
-  pub name: Box<str>,
+  pub name: String,
   pub attributes: Attributes,
   pub children: Nodes
 }
 
 impl Element {
-  pub fn new(name: impl Into<Box<str>>, children: impl Into<Nodes>) -> Self {
+  pub fn new(name: impl Into<String>, children: impl Into<Nodes>) -> Self {
     Element { name: name.into(), attributes: Attributes::new(), children: children.into() }
   }
 
-  pub fn with_attributes(name: impl Into<Box<str>>, attributes: Attributes, children: impl Into<Nodes>) -> Self {
+  pub fn with_attributes(name: impl Into<String>, attributes: Attributes, children: impl Into<Nodes>) -> Self {
     Element { name: name.into(), attributes, children: children.into() }
   }
 
@@ -375,14 +391,14 @@ impl Element {
   }
 
   pub fn expect_named(&self, name: &str) -> Result<(), ErrorUnexpectedElementExpectedElement> {
-    if self.name.as_ref() != name { Err(ErrorUnexpectedElementExpectedElement(self.clone(), name.into())) } else { Ok(()) }
+    if self.name != name { Err(ErrorUnexpectedElementExpectedElement(self.clone(), name.into())) } else { Ok(()) }
   }
 }
 
 #[repr(transparent)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nodes {
-  pub nodes: Box<[Node]>
+  pub nodes: Vec<Node>
 }
 
 impl Nodes {
@@ -391,11 +407,11 @@ impl Nodes {
   }
 
   pub fn new_text(text: impl Into<String>) -> Self {
-    Nodes { nodes: Box::new([Node::Text(text.into())]) }
+    Nodes { nodes: vec![Node::Text(text.into())] }
   }
 
   pub fn new_one(node: impl Into<Node>) -> Self {
-    Nodes { nodes: Box::new([node.into()]) }
+    Nodes { nodes: vec![node.into()] }
   }
 
   #[inline]
@@ -405,7 +421,7 @@ impl Nodes {
 
   pub fn deserialize_named_elements<T, C>(self, name: &str) -> Result<C, DeserializeError<T::Error>>
   where T: DeserializeNodes, C: FromIterator<T> {
-    self.into_iter_raw()
+    self.into_iter_unfiltered()
       .filter_map(Node::into_element_ignore_whitespace)
       .map(|element| {
         let element = element
@@ -423,7 +439,7 @@ impl Nodes {
   /// otherwise returns the first non-text node (element) that was found.
   /// If there are no nodes, an empty string is returned.
   pub fn try_into_text(self) -> Result<String, Element> {
-    match <[Node; 1]>::try_from(self.nodes.into_vec()) {
+    match <[Node; 1]>::try_from(self.nodes) {
       Ok([node]) => node.into_text(),
       Err(nodes) => {
         let mut out = String::new();
@@ -446,7 +462,7 @@ impl Nodes {
   /// Attempts to resolve this nodes list as a list of element nodes.
   /// If any non-whitespace text nodes are encountered, they will be returned as an error.
   pub fn try_into_elements_vec(self) -> Result<Vec<Element>, ErrorUnexpectedText> {
-    self.into_iter_raw()
+    self.into_iter_unfiltered()
       .filter_map(Node::into_element_ignore_whitespace)
       .collect::<Result<Vec<Element>, String>>()
       .map_err(ErrorUnexpectedText)
@@ -473,9 +489,9 @@ impl Nodes {
   /// Searches this nodes list for the given element names, returning a list of elements associated with those names.
   pub fn find_elements<const N: usize>(self, names: [&str; N]) -> Result<[Option<Element>; N], ErrorUnexpectedElementDuplicate> {
     let mut elements: [_; N] = std::array::from_fn(|_| None);
-    for node in self.into_iter_raw() {
+    for node in self.into_iter_unfiltered() {
       let Node::Element(element) = node else { continue };
-      let Some(i) = names.iter().position(|&n| n == element.name.as_ref()) else { continue };
+      let Some(i) = names.iter().position(|&n| n == element.name) else { continue };
       if let Some(element) = elements[i].replace(element) {
         return Err(ErrorUnexpectedElementDuplicate(element));
       };
@@ -485,52 +501,52 @@ impl Nodes {
   }
 
   #[inline]
-  pub fn iter(&self) -> IterNodesRef {
+  pub fn iter(&self) -> IterNodes<'_> {
     self.into_iter()
   }
 
   #[inline]
-  pub fn iter_mut(&mut self) -> IterNodesMut {
+  pub fn iter_mut(&mut self) -> IterNodesMut<'_> {
     self.into_iter()
   }
 
   #[inline]
-  pub fn into_iter_raw(self) -> VecIntoIter<Node> {
-    self.nodes.into_vec().into_iter()
+  pub fn into_iter_unfiltered(self) -> IntoIterNodesUnfiltered {
+    self.nodes.into_iter()
   }
 
   #[inline]
-  pub fn iter_raw(&self) -> SliceIter<Node> {
+  pub fn iter_unfiltered(&self) -> IterNodesUnfiltered<'_> {
     self.nodes.iter()
   }
 
   #[inline]
-  pub fn iter_mut_raw(&mut self) -> SliceIterMut<Node> {
+  pub fn iter_mut_unfiltered(&mut self) -> IterNodesMutUnfiltered<'_> {
     self.nodes.iter_mut()
   }
 }
 
 impl Default for Nodes {
   fn default() -> Self {
-    Nodes { nodes: Vec::new().into_boxed_slice() }
+    Nodes { nodes: Vec::new() }
   }
 }
 
 impl IntoIterator for Nodes {
   type Item = Node;
-  type IntoIter = IterNodes;
+  type IntoIter = IntoIterNodes;
 
   fn into_iter(self) -> Self::IntoIter {
-    self.into_iter_raw().filter(|node| !node.is_whitespace())
+    IntoIterNodes { iter: self.into_iter_unfiltered() }
   }
 }
 
 impl<'a> IntoIterator for &'a Nodes {
   type Item = &'a Node;
-  type IntoIter = IterNodesRef<'a>;
+  type IntoIter = IterNodes<'a>;
 
   fn into_iter(self) -> Self::IntoIter {
-    self.iter_raw().filter(|node| !node.is_whitespace())
+    IterNodes { iter: self.iter_unfiltered() }
   }
 }
 
@@ -539,13 +555,109 @@ impl<'a> IntoIterator for &'a mut Nodes {
   type IntoIter = IterNodesMut<'a>;
 
   fn into_iter(self) -> Self::IntoIter {
-    self.iter_mut_raw().filter(|node| !node.is_whitespace())
+    IterNodesMut { iter: self.iter_mut_unfiltered() }
   }
 }
 
-pub type IterNodes = Filter<VecIntoIter<Node>, fn(&Node) -> bool>;
-pub type IterNodesRef<'a> = Filter<SliceIter<'a, Node>, fn(&&'a Node) -> bool>;
-pub type IterNodesMut<'a> = Filter<SliceIterMut<'a, Node>, fn(&&'a mut Node) -> bool>;
+macro_rules! impl_iter_functions_filter {
+  (Iterator, $field:ident, $predicate:expr) => (
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+      self.$field.find($predicate)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+      let (_, upper) = self.$field.size_hint();
+      (0, upper)
+    }
+
+    #[inline]
+    fn fold<A, F>(self, init: A, f: F) -> A
+    where F: FnMut(A, Self::Item) -> A {
+      self.$field.filter($predicate).fold(init, f)
+    }
+  );
+  (DoubleEndedIterator, $field:ident, $predicate:expr) => (
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+      self.$field.rfind($predicate)
+    }
+
+    #[inline]
+    fn rfold<A, F>(self, init: A, f: F) -> A
+    where F: FnMut(A, Self::Item) -> A {
+      self.$field.filter($predicate).rfold(init, f)
+    }
+  );
+}
+
+pub type IntoIterNodesUnfiltered = <Vec<Node> as IntoIterator>::IntoIter;
+pub type IterNodesUnfiltered<'a> = <&'a [Node] as IntoIterator>::IntoIter;
+pub type IterNodesMutUnfiltered<'a> = <&'a mut [Node] as IntoIterator>::IntoIter;
+
+#[derive(Debug, Clone)]
+pub struct IntoIterNodes {
+  iter: IntoIterNodesUnfiltered
+}
+
+impl IntoIterNodes {
+  pub fn into_unfiltered(self) -> IntoIterNodesUnfiltered {
+    self.iter
+  }
+}
+
+impl Iterator for IntoIterNodes {
+  type Item = Node;
+
+  impl_iter_functions_filter!(Iterator, iter, |node| !node.is_whitespace());
+}
+
+impl DoubleEndedIterator for IntoIterNodes {
+  impl_iter_functions_filter!(DoubleEndedIterator, iter, |node| !node.is_whitespace());
+}
+
+#[derive(Debug, Clone)]
+pub struct IterNodes<'a> {
+  iter: IterNodesUnfiltered<'a>
+}
+
+impl<'a> IterNodes<'a> {
+  pub fn into_unfiltered(self) -> IterNodesUnfiltered<'a> {
+    self.iter
+  }
+}
+
+impl<'a> Iterator for IterNodes<'a> {
+  type Item = &'a Node;
+
+  impl_iter_functions_filter!(Iterator, iter, |node| !node.is_whitespace());
+}
+
+impl<'a> DoubleEndedIterator for IterNodes<'a> {
+  impl_iter_functions_filter!(DoubleEndedIterator, iter, |node| !node.is_whitespace());
+}
+
+#[derive(Debug)]
+pub struct IterNodesMut<'a> {
+  iter: IterNodesMutUnfiltered<'a>
+}
+
+impl<'a> IterNodesMut<'a> {
+  pub fn into_unfiltered(self) -> IterNodesMutUnfiltered<'a> {
+    self.iter
+  }
+}
+
+impl<'a> Iterator for IterNodesMut<'a> {
+  type Item = &'a mut Node;
+
+  impl_iter_functions_filter!(Iterator, iter, |node| !node.is_whitespace());
+}
+
+impl<'a> DoubleEndedIterator for IterNodesMut<'a> {
+  impl_iter_functions_filter!(DoubleEndedIterator, iter, |node| !node.is_whitespace());
+}
 
 impl FromIterator<Element> for Nodes {
   fn from_iter<T: IntoIterator<Item = Element>>(iter: T) -> Self {
@@ -565,19 +677,13 @@ impl<const N: usize> From<[Node; N]> for Nodes {
   }
 }
 
-impl From<Box<[Node]>> for Nodes {
-  fn from(nodes: Box<[Node]>) -> Self {
+impl From<Vec<Node>> for Nodes {
+  fn from(nodes: Vec<Node>) -> Self {
     Nodes { nodes }
   }
 }
 
-impl From<Vec<Node>> for Nodes {
-  fn from(nodes: Vec<Node>) -> Self {
-    Nodes { nodes: nodes.into_boxed_slice() }
-  }
-}
-
-impl From<Nodes> for Box<[Node]> {
+impl From<Nodes> for Vec<Node> {
   fn from(value: Nodes) -> Self {
     value.nodes
   }
@@ -599,7 +705,7 @@ impl DerefMut for Nodes {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attributes {
-  pub list: Box<[(Box<str>, Box<str>)]>
+  pub list: Vec<(String, String)>
 }
 
 impl Attributes {
@@ -607,10 +713,10 @@ impl Attributes {
     Attributes::default()
   }
 
-  pub fn find_attributes<const N: usize>(self, names: [&str; N]) -> Result<[Option<Box<str>>; N], ErrorUnexpectedAttributeDuplicate> {
+  pub fn find_attributes<const N: usize>(self, names: [&str; N]) -> Result<[Option<String>; N], ErrorUnexpectedAttributeDuplicate> {
     let mut attributes: [_; N] = std::array::from_fn(|_| None);
-    for (name, value) in self.list.into_vec().into_iter() {
-      let Some(i) = names.iter().position(|&n| n == name.as_ref()) else { continue };
+    for (name, value) in self.list.into_iter() {
+      let Some(i) = names.iter().position(|&n| n == name) else { continue };
       if let Some(value) = attributes[i].replace(value) {
         return Err(ErrorUnexpectedAttributeDuplicate(name, value));
       };
@@ -622,42 +728,36 @@ impl Attributes {
 
 impl Default for Attributes {
   fn default() -> Self {
-    Attributes { list: Vec::new().into_boxed_slice() }
+    Attributes { list: Vec::new() }
   }
 }
 
-impl<const N: usize> From<[(Box<str>, Box<str>); N]> for Attributes {
-  fn from(value: [(Box<str>, Box<str>); N]) -> Self {
-    Attributes { list: Box::new(value) }
+impl<const N: usize> From<[(String, String); N]> for Attributes {
+  fn from(value: [(String, String); N]) -> Self {
+    Attributes { list: Vec::from(value) }
   }
 }
 
-impl From<Box<[(Box<str>, Box<str>)]>> for Attributes {
-  fn from(value: Box<[(Box<str>, Box<str>)]>) -> Self {
+impl From<Vec<(String, String)>> for Attributes {
+  fn from(value: Vec<(String, String)>) -> Self {
     Attributes { list: value }
   }
 }
 
-impl From<Vec<(Box<str>, Box<str>)>> for Attributes {
-  fn from(value: Vec<(Box<str>, Box<str>)>) -> Self {
-    Attributes { list: value.into_boxed_slice() }
-  }
-}
-
-impl From<Attributes> for Box<[(Box<str>, Box<str>)]> {
+impl From<Attributes> for Vec<(String, String)> {
   fn from(value: Attributes) -> Self {
     value.list
   }
 }
 
-impl FromIterator<(Box<str>, Box<str>)> for Attributes {
-  fn from_iter<T: IntoIterator<Item = (Box<str>, Box<str>)>>(iter: T) -> Self {
+impl FromIterator<(String, String)> for Attributes {
+  fn from_iter<T: IntoIterator<Item = (String, String)>>(iter: T) -> Self {
     Attributes { list: iter.into_iter().collect() }
   }
 }
 
 impl Deref for Attributes {
-  type Target = [(Box<str>, Box<str>)];
+  type Target = [(String, String)];
 
   fn deref(&self) -> &Self::Target {
     &self.list
@@ -777,7 +877,7 @@ pub fn write_nodes<W: Write>(writer: W, nodes: &Nodes, indent: Option<Indent>, v
 }
 
 fn push_nodes_recursive<W: Write>(writer: &mut Writer<W>, nodes: &Nodes) -> Result<(), quick_xml::Error> {
-  for node in nodes.iter_raw() {
+  for node in nodes.iter_unfiltered() {
     match node {
       Node::Element(element) => {
         push_element_recursive(writer, element)?;
@@ -847,9 +947,9 @@ fn pull_nodes_recursive<R: BufRead>(reader: &mut Reader<R>, buf: &mut Vec<u8>) -
   Ok(Nodes::from(nodes))
 }
 
-fn resolve_name(name: QName, decoder: Decoder) -> Result<Box<str>, quick_xml::Error> {
+fn resolve_name(name: QName, decoder: Decoder) -> Result<String, quick_xml::Error> {
   decoder.decode(name.into_inner())
-    .map(|name| name.into_owned().into_boxed_str())
+    .map(|name| name.into_owned())
     .map_err(quick_xml::Error::Encoding)
 }
 
@@ -859,11 +959,11 @@ fn resolve_attributes(attributes: AttributesIter, decoder: Decoder) -> Result<At
     .collect::<Result<Attributes, quick_xml::Error>>()
 }
 
-fn resolve_attribute(attribute: Attribute, decoder: Decoder) -> Result<(Box<str>, Box<str>), quick_xml::Error> {
+fn resolve_attribute(attribute: Attribute, decoder: Decoder) -> Result<(String, String), quick_xml::Error> {
   let key = resolve_name(attribute.key, decoder)?;
   let value_decoded = decoder.decode(attribute.value.as_ref())?;
   let value = unescape(value_decoded.as_ref())?;
-  Ok((key, value.into_owned().into_boxed_str()))
+  Ok((key, value.into_owned()))
 }
 
 fn is_whitespace(s: &str) -> bool {

@@ -1,7 +1,6 @@
 use crate::{Element, Node};
 
 use std::str::FromStr;
-use std::convert::Infallible;
 
 use thiserror::Error;
 
@@ -13,11 +12,11 @@ pub struct ErrorUnexpectedElementExpectedText(pub Element);
 
 #[derive(Debug, Error)]
 #[error("unexpected element {:?}, expected element {:?}", .0.name, .1)]
-pub struct ErrorUnexpectedElementExpectedElement(pub Element, pub Box<str>);
+pub struct ErrorUnexpectedElementExpectedElement(pub Element, pub String);
 
 #[derive(Debug, Error)]
 #[error("unexpected text {:?}, expected element {:?}", .0, .1)]
-pub struct ErrorUnexpectedTextExpectedElement(pub String, pub Box<str>);
+pub struct ErrorUnexpectedTextExpectedElement(pub String, pub String);
 
 #[derive(Debug, Error)]
 #[error("unexpected text {:?}", .0)]
@@ -29,15 +28,15 @@ pub struct ErrorUnexpectedElementDuplicate(pub Element);
 
 #[derive(Debug, Error)]
 #[error("unexpected duplicate attribute {:?} {:?}", .0, .1)]
-pub struct ErrorUnexpectedAttributeDuplicate(pub Box<str>, pub Box<str>);
+pub struct ErrorUnexpectedAttributeDuplicate(pub String, pub String);
 
 #[derive(Debug, Error)]
 #[error("missing element {:?}", .0)]
-pub struct ErrorMissingElement(pub Box<str>);
+pub struct ErrorMissingElement(pub String);
 
 #[derive(Debug, Error)]
 #[error("missing attribute {:?}", .0)]
-pub struct ErrorMissingAttribute(pub Box<str>);
+pub struct ErrorMissingAttribute(pub String);
 
 #[derive(Debug, Error)]
 #[error("incorrect nodes count: found {}, expected {}", .0.len(), .1)]
@@ -70,11 +69,11 @@ pub enum Error {
 }
 
 impl Error {
-  pub fn new_missing_element(name: impl Into<Box<str>>) -> Self {
+  pub fn new_missing_element(name: impl Into<String>) -> Self {
     Error::MissingElement(ErrorMissingElement(name.into()))
   }
 
-  pub fn new_missing_attribute(name: impl Into<Box<str>>) -> Self {
+  pub fn new_missing_attribute(name: impl Into<String>) -> Self {
     Error::MissingAttribute(ErrorMissingAttribute(name.into()))
   }
 }
