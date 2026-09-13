@@ -309,12 +309,13 @@ pub struct Root<T> {
 }
 
 impl<T> DeserializeNodes for Root<T>
-where T: DeserializeElement<Error = Error> {
-  type Error = Error;
+where T: DeserializeElement, Error: Into<T::Error> {
+  type Error = T::Error;
 
   fn deserialize_nodes(nodes: Nodes) -> Result<Self, Self::Error> {
     nodes.try_into_one_element()
       .map_err(Error::from)
+      .map_err(Error::into)
       .and_then(T::deserialize_element)
       .map(|element| Root { element })
   }
